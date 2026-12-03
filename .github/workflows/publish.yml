@@ -1,0 +1,116 @@
+# Builds the Fedora image natively per platform and pushes it to GHCR only, for initial testing.
+#
+# Restricted to ghcr.io/<owner>/devcontainer-fedora: no Quay promotion, OpenBao signing, change
+# comparison, or sandbox kit updates. Every run pushes the recovery tag build-<run id>; pushes to
+# fedora and manual runs that ask for it also tag :latest.
+name: publish
+run-name: >-
+  ${{ github.event_name == 'push'
+      && format('Publish {0}', github.ref_name)
+      || format('Publish {0} — manual{1} by @{2}', github.ref_name, inputs.no_cache && ' (no cache)' || '', github.actor) }}
+
+on:
+  push:
+    branches: [fedora]
+  workflow_dispatch:
+    inputs:
+      latest:
+        description: Also tag the built image as latest
+        type: boolean
+        default: false
+      no_cache:
+        description: Rebuild without using the BuildKit cache
+        type: boolean
+        default: false
+
+permissions: {}
+
+# Scoped per ref so test builds on fedora never queue behind main's publish runs.
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # The image's base.name and base.digest come from the base stage's FROM line. It stays a
+  # literal pin, rather than an ARG, because Dependabot doesn't update FROM lines that use one.
+  base:
+    name: Read the base image
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      name: ${{ steps.base.outputs.name }}
+      digest: ${{ steps.base.outputs.digest }}
+    steps:
+      - name: Check out the Dockerfile
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: Dockerfile
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      # The final stage starts FROM base, the stage pinning Fedora. A Docker Hub short name is
+      # written out in full: fedora:45 is docker.io/library/fedora:45.
+      - name: Read the base stage's FROM
+        id: base
+        run: |
+          ref=$(awk '$1 == "FROM" && $3 == "AS" && $4 == "base" { print $2 }' Dockerfile)
+          if [[ ! $ref =~ ^([^@]+)@(sha256:[0-9a-f]{64})$ ]]; then
+            echo "::error file=Dockerfile::The base stage's FROM isn't a single <name>@sha256:<digest> pin: ${ref:-none}"
+            exit 1
+          fi
+          name=${BASH_REMATCH[1]} digest=${BASH_REMATCH[2]}
+          first=${name%%/*}
+          if [[ $name != */* ]]; then
+            name=docker.io/library/$name
+          elif [[ $first != *.* && $first != *:* && $first != localhost ]]; then
+            name=docker.io/$name
+          fi
+          echo "name=$name" >>"$GITHUB_OUTPUT"
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
+          echo "$name@$digest"
+
+  build:
+    name: Build and push to GHCR
+    needs: base
+    uses: docker/github-builder/.github/workflows/bake.yml@cbc9d42f8c89a55623392aadd03600965b80e963 # v1.18.1
+    permissions:
+      contents: read
+      packages: write # push the image to GHCR
+      id-token: write # signing, and signed cache entries
+    with:
+      target: image
+      output: image
+      push: true
+      sbom: true
+      cache: true
+      cache-scope: fedora-image
+      cache-mode: max
+      vars: |
+        REVISION=${{ github.sha }}
+        REPOSITORY_URL=${{ github.server_url }}/${{ github.repository }}
+        BASE_NAME=${{ needs.base.outputs.name }}
+        BASE_DIGEST=${{ needs.base.outputs.digest }}
+        NO_CACHE=${{ inputs.no_cache || false }}
+      meta-images: ghcr.io/${{ github.repository_owner }}/devcontainer-fedora
+      meta-tags: |
+        type=raw,value=build-${{ github.run_id }}
+        type=raw,value=latest,enable=${{ github.event_name != 'workflow_dispatch' || inputs.latest }}
+      # finalize assembles the multi-platform index, and only these annotations reach it. They're
+      # added to metadata-action's standard OCI annotations, and replace any with the same key.
+      # GHCR shows the index's description. Keep these in step with docker-bake.hcl.
+      set-meta-annotations: true
+      meta-annotations: |
+        org.opencontainers.image.description=Fedora 45 image for GitHub Actions CI and OpenShell agent sandboxes.
+        org.opencontainers.image.vendor=frithuz
+        org.opencontainers.image.base.name=${{ needs.base.outputs.name }}
+        org.opencontainers.image.base.digest=${{ needs.base.outputs.digest }}
+    secrets:
+      # GHCR for the push.
+      registry-auths: |
+        - registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
