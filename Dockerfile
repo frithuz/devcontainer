@@ -125,6 +125,63 @@ RUN dnf install -y --setopt=install_weak_deps=False \
       zip \
  && dnf clean all
 
+# Headless Wayland (labwc), CPU software rendering (LLVMpipe + Lavapipe), and
+# Native Shell (nsh.dev) Linux build/runtime dependencies (GTK 4 + GSK + Pango,
+# GStreamer media, AT-SPI2, and GPUI Wayland/X11/Vulkan support). WebKitGTK is
+# intentionally omitted; clang-libs from `clang` already provides libclang.so
+# for bindgen without pulling llvm-static via clang-devel, and install_weak_deps=False
+# requires fonts, keymaps, icon themes, MIME data, and Mesa/Vulkan software
+# drivers to be listed explicitly.
+RUN dnf install -y --setopt=install_weak_deps=False \
+      adwaita-icon-theme \
+      alsa-lib-devel \
+      at-spi2-core \
+      dbus-daemon \
+      dejavu-sans-fonts \
+      dejavu-sans-mono-fonts \
+      dejavu-serif-fonts \
+      fontconfig \
+      fontconfig-devel \
+      freetype-devel \
+      glycin-loaders \
+      google-noto-color-emoji-fonts \
+      grim \
+      gsettings-desktop-schemas \
+      gstreamer1 \
+      gstreamer1-devel \
+      gstreamer1-plugin-gtk4 \
+      gstreamer1-plugins-base \
+      gstreamer1-plugins-base-devel \
+      gstreamer1-plugins-good \
+      gtk4-devel \
+      hicolor-icon-theme \
+      labwc \
+      libX11-devel \
+      librsvg2 \
+      libxcb-devel \
+      libxkbcommon-devel \
+      libxkbcommon-x11-devel \
+      libzstd-devel \
+      mesa-dri-drivers \
+      mesa-libEGL \
+      mesa-libEGL-devel \
+      mesa-libGL \
+      mesa-libGL-devel \
+      mesa-vulkan-drivers \
+      shared-mime-info \
+      vulkan-loader \
+      vulkan-tools \
+      wayland-devel \
+      wayland-protocols-devel \
+      wayland-utils \
+      wl-clipboard \
+      wlr-randr \
+      wlrctl \
+      wtype \
+      xkeyboard-config \
+ && fc-cache -f \
+ && dnf clean all
+
 # Node.js from nodejs.org, only the node binary: no npm, npx or corepack.
 # A major for its newest release, such as "26", or an exact version.
 ARG NODE_VERSION=26
@@ -382,13 +439,191 @@ COPY --chmod=0644 <<'EOF' /etc/tmux.conf
 set -g allow-passthrough on
 EOF
 
+# Helper to run GUI apps and tests inside an isolated headless Wayland (labwc)
+# and D-Bus session with CPU software rendering when no GPU is attached.
+COPY --chmod=0755 <<'EOF' /usr/local/bin/wayland-run
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Usage: wayland-run [--size WxH[@Hz]] [--scale N] [--no-dbus] [--] <command> [args...]
+
+Run a command inside an isolated headless Wayland (labwc) and D-Bus session
+with CPU software rendering (LLVMpipe + Lavapipe) when no GPU is present.
+
+Options:
+  --size WxH[@Hz]  Set HEADLESS-1 mode via wlr-randr (default: 1280x800@60Hz; "" to skip)
+  --scale N        Set HEADLESS-1 scale factor via wlr-randr (e.g., 2)
+  --no-dbus        Do not start a private dbus-run-session bus
+  -h, --help       Show this help
+USAGE
+}
+
+size="${WAYLAND_RUN_SIZE-1280x800@60Hz}"
+scale="${WAYLAND_RUN_SCALE-}"
+use_dbus=1
+orig_args=("$@")
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --size)
+      [ "$#" -ge 2 ] || { echo "wayland-run: --size requires an argument" >&2; exit 2; }
+      size="$2"
+      shift 2
+      ;;
+    --size=*)
+      size="${1#--size=}"
+      shift
+      ;;
+    --scale)
+      [ "$#" -ge 2 ] || { echo "wayland-run: --scale requires an argument" >&2; exit 2; }
+      scale="$2"
+      shift 2
+      ;;
+    --scale=*)
+      scale="${1#--scale=}"
+      shift
+      ;;
+    --no-dbus)
+      use_dbus=0
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      echo "wayland-run: unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+if [ "$#" -eq 0 ]; then
+  usage >&2
+  exit 2
+fi
+
+if [ "$use_dbus" -eq 1 ] && [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -z "${_WAYLAND_RUN_IN_DBUS:-}" ]; then
+  export _WAYLAND_RUN_IN_DBUS=1
+  exec dbus-run-session -- "$0" "${orig_args[@]}"
+fi
+unset _WAYLAND_RUN_IN_DBUS
+
+runtime_dir="$(mktemp -d "${TMPDIR:-/tmp}/wayland-run.XXXXXX")"
+chmod 0700 "$runtime_dir"
+labwc_pid=""
+
+cleanup() {
+  if [ -n "$labwc_pid" ] && kill -0 "$labwc_pid" 2>/dev/null; then
+    kill "$labwc_pid" 2>/dev/null || true
+    i=0
+    while [ "$i" -lt 40 ] && kill -0 "$labwc_pid" 2>/dev/null; do
+      sleep 0.05
+      i=$((i + 1))
+    done
+    if kill -0 "$labwc_pid" 2>/dev/null; then
+      kill -9 "$labwc_pid" 2>/dev/null || true
+    fi
+    wait "$labwc_pid" 2>/dev/null || true
+  fi
+  rm -rf "$runtime_dir"
+}
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap cleanup EXIT
+
+export XDG_RUNTIME_DIR="$runtime_dir"
+export XDG_SESSION_TYPE=wayland
+export GDK_BACKEND="${GDK_BACKEND:-wayland}"
+export WINIT_UNIX_BACKEND="${WINIT_UNIX_BACKEND:-wayland}"
+export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-wayland}"
+export CLUTTER_BACKEND="${CLUTTER_BACKEND:-wayland}"
+
+if [ ! -e /dev/dri/renderD128 ]; then
+  export LIBGL_ALWAYS_SOFTWARE="${LIBGL_ALWAYS_SOFTWARE:-1}"
+  export GALLIUM_DRIVER="${GALLIUM_DRIVER:-llvmpipe}"
+  if [ -z "${VK_DRIVER_FILES:-}" ] && [ -z "${VK_ICD_FILENAMES:-}" ]; then
+    for icd in /usr/share/vulkan/icd.d/lvp_icd.*.json; do
+      if [ -f "$icd" ]; then
+        export VK_DRIVER_FILES="$icd"
+        export VK_ICD_FILENAMES="$icd"
+        break
+      fi
+    done
+  fi
+fi
+
+unset WAYLAND_DISPLAY
+WLR_BACKENDS=headless \
+WLR_RENDERER="${WLR_RENDERER:-pixman}" \
+WLR_LIBINPUT_NO_DEVICES=1 \
+WLR_HEADLESS_OUTPUTS="${WLR_HEADLESS_OUTPUTS:-1}" \
+  labwc >"$runtime_dir/labwc.log" 2>&1 &
+labwc_pid=$!
+
+wayland_display=""
+i=0
+while [ "$i" -lt 200 ]; do
+  if ! kill -0 "$labwc_pid" 2>/dev/null; then
+    echo "wayland-run: labwc exited unexpectedly:" >&2
+    cat "$runtime_dir/labwc.log" >&2
+    exit 1
+  fi
+  for sock in "$runtime_dir"/wayland-*; do
+    case "$sock" in
+      *.lock) continue ;;
+    esac
+    if [ -S "$sock" ]; then
+      wayland_display="${sock##*/}"
+      break 2
+    fi
+  done
+  sleep 0.05
+  i=$((i + 1))
+done
+
+if [ -z "$wayland_display" ]; then
+  echo "wayland-run: timed out waiting for Wayland socket:" >&2
+  cat "$runtime_dir/labwc.log" >&2
+  exit 1
+fi
+export WAYLAND_DISPLAY="$wayland_display"
+
+if [ -n "$size" ] || [ -n "$scale" ]; then
+  randr_args=(--output HEADLESS-1)
+  if [ -n "$size" ]; then
+    randr_args+=(--custom-mode "$size")
+  fi
+  if [ -n "$scale" ]; then
+    randr_args+=(--scale "$scale")
+  fi
+  if ! wlr-randr "${randr_args[@]}" >/dev/null 2>&1; then
+    echo "wayland-run: warning: failed to configure HEADLESS-1 via wlr-randr" >&2
+  fi
+fi
+
+status=0
+"$@" || status=$?
+exit "$status"
+EOF
+
 RUN install -d -m 0755 /etc/openshell
 COPY --chmod=0644 <<'EOF' /etc/openshell/environment.md
 # OpenShell Dev Environment
 
 ## Sandbox Boundaries
 - **User:** `sandbox` (UID/GID 1000), `HOME=/sandbox`, login shell `/bin/bash`.
-- **Writable paths:** `/sandbox` and `/tmp` (under OpenShell's default Landlock policy). System trees (`/usr`, `/etc`, `/lib`) are read-only.
+- **Writable paths:** `/sandbox`, `/tmp`, and `/dev/shm` (under OpenShell's default Landlock policy). System trees (`/usr`, `/etc`, `/lib`) are read-only.
 - **No privilege escalation:** `sudo` is not installed and system packages cannot be installed via `dnf` at runtime.
 - **Networking:** OpenShell enforces a default-deny egress proxy (default image policy at `/etc/openshell/policy.yaml`: agent APIs allowed; Git/GitHub and package registries are read-only by default). If a download or network request fails or hangs, assume it is blocked by network policy rather than broken tooling; prefer pre-installed tools and local/cached dependencies.
 
@@ -397,6 +632,7 @@ COPY --chmod=0644 <<'EOF' /etc/openshell/environment.md
 - **Node.js:** `node` (v26 binary only — no `npm`, `npx`, or `corepack`), `pnpm`, `pnpx`, `pnx` (`PNPM_HOME=/sandbox/.pnpm`).
 - **Python:** `python3`/`python`, `pip`, `uv`, `uvx`.
 - **Native build toolchain:** `gcc`, `g++`, `clang`, `lld`, `cmake`, `make`, `pkg-config`, `openssl-devel`, `python3-devel`.
+- **Headless Wayland & Desktop GUI (Native Shell / GTK 4 / GPUI):** `wayland-run` (runs commands in an isolated headless `labwc` + `dbus-run-session` session with LLVMpipe/Lavapipe software rendering), `labwc`, `grim`, `wtype`, `wlrctl`, `wlr-randr`, `wl-copy`/`wl-paste`, `wayland-info`, `vulkaninfo`, `gtk4-devel`, `gstreamer1` (base/good/gtk4 plugins), `alsa-lib-devel`, `at-spi2-core`, `wayland-devel`, `libxkbcommon-devel`, `libxkbcommon-x11-devel`, `libxcb-devel`, `fontconfig-devel`, `freetype-devel`, `libzstd-devel`, `mesa-dri-drivers`, `mesa-vulkan-drivers`, `vulkan-loader`. WebKitGTK is intentionally not installed.
 - **Code search & inspection:** `rg` (`ripgrep`), `fd`, `ast-grep`, `tree`, `fzf`, `lsd`, `bat`, `file`, `diff`, `patch`, `nvim`.
 - **Git & GitHub:** `git`, `gh`, `gh actions-lock`, `gh stack`.
 - **Linters & formatters:** `actionlint`, `zizmor`, `shellcheck`, `shfmt`, `betterleaks`.
@@ -429,6 +665,7 @@ filesystem_policy:
   read_write:
     - /sandbox
     - /tmp
+    - /dev/shm
     - /dev/null
 
 landlock:
