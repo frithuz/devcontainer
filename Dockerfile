@@ -9,13 +9,17 @@ FROM ghcr.io/amacneil/dbmate:2.38.2@sha256:fb4fe7cabfe98cf864d63ce083867f3c303a8
 FROM ghcr.io/joshrotenberg/adrs:0.13.0@sha256:7858d9917c73b3d65f54a685d7424d2bf15fcc2da79fc09ff0444bc732aed44c AS adrs
 FROM mvdan/shfmt:v3.15.0@sha256:4c931dbe323812524e4ca7bd8d845eca0733067ad89123d518d2a4aa5c886a25 AS shfmt
 FROM ghcr.io/astral-sh/uv:0.13.12@sha256:9a080616fc96583cc7014041433121eec66b0e00d255a25b4d9ba81397716fbb AS uv
+FROM rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 AS actionlint
+FROM ghcr.io/zizmorcore/zizmor:1.33.1@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516 AS zizmor
 
 # rustup and Rust from the Rust project's official image, at the image's paths,
-# plus clippy and rustfmt, which its minimal profile leaves out. The toolchain is
-# the image's exact release, so a new Rust arrives with the image's next digest
-# rather than `rustup update`. The image leaves both directories world-writable.
+# plus clippy, rustfmt, rust-analyzer, and rust-src, which its minimal profile
+# leaves out. The toolchain is the image's exact release, so a new Rust arrives
+# with the image's next digest rather than `rustup update`. The image leaves
+# both directories world-writable.
 FROM rust:1.100-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS rust
-RUN rustup component add clippy rustfmt \
+RUN rustup component add clippy rustfmt rust-analyzer rust-src \
+ && { [ -e "$CARGO_HOME/bin/rust-analyzer" ] || ln "$CARGO_HOME/bin/rustup" "$CARGO_HOME/bin/rust-analyzer"; } \
  && chmod -R go-w "$RUSTUP_HOME" "$CARGO_HOME"
 
 FROM fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c AS base
@@ -37,36 +41,43 @@ ENV LANG=en_US.UTF-8 \
 RUN groupadd --gid 1000 sandbox \
  && useradd --uid 1000 --gid 1000 --home-dir /sandbox --create-home --shell /bin/bash sandbox
 
-# Install the agent CLIs as the sandbox user in a build stage so the final stage
-# never sets USER (keeping OCI Config.User empty: root in GitHub Actions,
-# UID/GID 1000 in OpenShell). One layer per tool, so changing one version
-# doesn't re-download the others.
+# Install the agent CLIs globally under /usr/local in a separate build stage so
+# the final stage keeps all agent binaries root-owned and read-only under
+# OpenShell's default Landlock /usr policy, while runtime state stays in each
+# user's $HOME. One layer per tool, so changing one version doesn't re-download
+# the others.
 FROM base AS agents
 
-USER sandbox
-WORKDIR /sandbox
-
-# Each installer puts its launcher in ~/.local/bin, which Fedora's default
-# ~/.bashrc already puts on PATH. Having it on PATH during the install keeps
-# the Claude and Codex installers from adding it to the shell profile.
-
 # "latest", "stable", or a specific version.
+# The installer writes to $HOME/.local; promote the resolved standalone binary
+# to /usr/local/bin.
 ARG CLAUDE_VERSION=latest
 RUN export PATH="$HOME/.local/bin:$PATH" \
- && curl -fsSL https://claude.ai/install.sh | bash -s -- "$CLAUDE_VERSION"
+ && curl -fsSL https://claude.ai/install.sh | bash -s -- "$CLAUDE_VERSION" \
+ && install -m 0755 "$(readlink -f "$HOME/.local/bin/claude")" /usr/local/bin/claude \
+ && rm -rf "$HOME/.local" "$HOME/.claude"
 
 # "latest" or a specific version.
+# Install the standalone package under /usr/local/lib/codex (covered by
+# OpenShell's default read-only /usr Landlock rule) and its launcher symlink in
+# /usr/local/bin. CODEX_HOME is only set during install so runtime state stays
+# in $HOME/.codex.
 ARG CODEX_VERSION=latest
-RUN export PATH="$HOME/.local/bin:$PATH" \
- && curl -fsSL https://chatgpt.com/codex/install.sh \
-    | CODEX_RELEASE="$CODEX_VERSION" CODEX_NON_INTERACTIVE=1 sh \
- && rm -rf "$HOME/.codex/tmp"  # helper links from the installer's codex run; stale at runtime
+RUN curl -fsSL https://chatgpt.com/codex/install.sh \
+    | CODEX_INSTALL_DIR=/usr/local/bin \
+      CODEX_HOME=/usr/local/lib/codex \
+      CODEX_RELEASE="$CODEX_VERSION" \
+      CODEX_NON_INTERACTIVE=1 \
+      sh \
+ && rm -rf /usr/local/lib/codex/tmp /usr/local/lib/codex/packages/standalone/install.lock \
+ && chown -hR 0:0 /usr/local/lib/codex \
+ && chmod -R a+rX,go-w /usr/local/lib/codex
 
-# Always installs the latest release; the installer has no version option. It
-# appends a PATH line to ~/.bashrc and ~/.bash_profile even when ~/.local/bin is
-# already on PATH, so put the untouched defaults back.
-RUN curl -fsSL https://antigravity.google/cli/install.sh | bash \
- && cp /etc/skel/.bashrc /etc/skel/.bash_profile "$HOME/"
+# Always installs the latest release; the installer has no version option.
+# --dir places the flat binary directly in /usr/local/bin.
+RUN curl -fsSL https://antigravity.google/cli/install.sh \
+    | bash -s -- --dir /usr/local/bin \
+ && rm -rf "$HOME/.cache/antigravity"
 
 # Final image: never sets USER, so GitHub Actions container jobs run as root and
 # OpenShell falls back to UID/GID 1000 (sandbox).
@@ -76,6 +87,8 @@ FROM base
 # runtime dependency, and native build toolchain (C/C++, clang/lld, CMake,
 # OpenSSL headers) in one dnf layer.
 RUN dnf install -y --setopt=install_weak_deps=False \
+      ShellCheck \
+      bat \
       clang \
       cmake \
       diffutils \
@@ -90,6 +103,7 @@ RUN dnf install -y --setopt=install_weak_deps=False \
       lsd \
       lsof \
       make \
+      neovim \
       net-tools \
       netcat \
       openssl \
@@ -104,6 +118,8 @@ RUN dnf install -y --setopt=install_weak_deps=False \
       ripgrep \
       socat \
       sqlite \
+      tmux \
+      tree \
       unzip \
       which \
       zip \
@@ -206,6 +222,8 @@ COPY --from=dbmate /usr/local/bin/dbmate /usr/local/bin/dbmate
 COPY --from=adrs /usr/local/bin/adrs /usr/local/bin/adrs
 COPY --from=shfmt /bin/shfmt /usr/local/bin/shfmt
 COPY --from=uv /uv /uvx /usr/local/bin/
+COPY --from=actionlint /usr/local/bin/actionlint /usr/local/bin/actionlint
+COPY --from=zizmor /usr/bin/zizmor /usr/local/bin/zizmor
 
 # CLI tools without upstream images, each pinned by SHA-256 per architecture.
 # Dependabot can't update them: bump the version and both SHA-256 values together.
@@ -349,14 +367,283 @@ RUN case "$(uname -m)" in \
       "$GH_STACK_VERSION" "$dir" > "$dir/manifest.yml" \
  && chown -hR 1000:1000 "$dir"
 
-# Agent CLIs from the agents stage, placed last so updating an agent doesn't
-# invalidate the toolchain layers above. Symlinks target the launchers rather
-# than a specific release so self-updates by sandbox are picked up here too.
-COPY --from=agents --chown=1000:1000 /sandbox/ /sandbox/
-RUN ln -s /sandbox/.local/bin/claude /usr/local/bin/claude \
- && ln -s /sandbox/.local/bin/codex /usr/local/bin/codex \
- && ln -s /sandbox/.local/bin/agy /usr/local/bin/agy
+# System defaults for git, tmux, and OpenShell environment discoverability.
+# Placed before the agents copy so editing these doesn't invalidate toolchains.
+COPY --chmod=0644 <<'EOF' /etc/gitconfig
+[safe]
+	directory = *
+[init]
+	defaultBranch = main
+EOF
 
-ENV PATH=/sandbox/.cargo/bin:/sandbox/.pnpm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# Forward OSC sequences (such as OpenShell's OSC 7501 agent-status signals)
+# through tmux panes.
+COPY --chmod=0644 <<'EOF' /etc/tmux.conf
+set -g allow-passthrough on
+EOF
+
+RUN install -d -m 0755 /etc/openshell
+COPY --chmod=0644 <<'EOF' /etc/openshell/environment.md
+# OpenShell Dev Environment
+
+## Sandbox Boundaries
+- **User:** `sandbox` (UID/GID 1000), `HOME=/sandbox`, login shell `/bin/bash`.
+- **Writable paths:** `/sandbox` and `/tmp` (under OpenShell's default Landlock policy). System trees (`/usr`, `/etc`, `/lib`) are read-only.
+- **No privilege escalation:** `sudo` is not installed and system packages cannot be installed via `dnf` at runtime.
+- **Networking:** OpenShell enforces a default-deny egress proxy (default image policy at `/etc/openshell/policy.yaml`: agent APIs allowed; Git/GitHub and package registries are read-only by default). If a download or network request fails or hangs, assume it is blocked by network policy rather than broken tooling; prefer pre-installed tools and local/cached dependencies.
+
+## Pre-Installed Runtimes & Tools
+- **Rust:** `rustc`, `cargo`, `rustup` (`RUSTUP_HOME=/sandbox/.rustup`), `clippy`, `rustfmt`, `rust-analyzer`, `rust-src`, `cargo-nextest`.
+- **Node.js:** `node` (v26 binary only — no `npm`, `npx`, or `corepack`), `pnpm`, `pnpx`, `pnx` (`PNPM_HOME=/sandbox/.pnpm`).
+- **Python:** `python3`/`python`, `pip`, `uv`, `uvx`.
+- **Native build toolchain:** `gcc`, `g++`, `clang`, `lld`, `cmake`, `make`, `pkg-config`, `openssl-devel`, `python3-devel`.
+- **Code search & inspection:** `rg` (`ripgrep`), `fd`, `ast-grep`, `tree`, `fzf`, `lsd`, `bat`, `file`, `diff`, `patch`, `nvim`.
+- **Git & GitHub:** `git`, `gh`, `gh actions-lock`, `gh stack`.
+- **Linters & formatters:** `actionlint`, `zizmor`, `shellcheck`, `shfmt`, `betterleaks`.
+- **Data, workflows & diagnostics:** `jq`, `yq`, `sqlite3`, `dbmate`, `adrs`, `task`, `hyperfine`, `tmux`, `lsof`, `nc`, `socat`, `dnslookup`, `trip`.
+- **Agent CLIs (read-only global installs):** `claude`, `codex`, `agy` under `/usr/local/bin`.
+
+## Runtime Install Locations (Already on `PATH`)
+- `/sandbox/.local/bin` (`uv tool install`, `pip install --user`)
+- `/sandbox/.cargo/bin` (`cargo install`)
+- `/sandbox/.pnpm/bin` (`pnpm add -g`)
+EOF
+
+# Embedded default OpenShell policy (used when no --policy or
+# OPENSHELL_SANDBOX_POLICY is supplied). Validate changes with
+# `openshell policy lint`.
+COPY --chmod=0644 <<'EOF' /etc/openshell/policy.yaml
+version: 1
+
+# Static sandbox setup (locked at sandbox creation by Landlock and container user).
+filesystem_policy:
+  include_workdir: true
+  read_only:
+    - /usr
+    - /lib
+    - /lib64
+    - /proc
+    - /dev/urandom
+    - /etc
+    - /var/log
+  read_write:
+    - /sandbox
+    - /tmp
+    - /dev/null
+
+landlock:
+  compatibility: best_effort
+
+process:
+  run_as_user: sandbox
+  run_as_group: sandbox
+
+# Dynamic per-binary egress rules (default-deny; live-reloadable via `openshell policy`).
+network_policies:
+  claude_code:
+    name: claude-code
+    endpoints:
+      - host: api.anthropic.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+      - host: platform.claude.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+      - host: claude.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+    binaries:
+      - path: /usr/local/bin/claude
+
+  codex:
+    name: codex
+    endpoints:
+      - host: api.openai.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+      - host: chatgpt.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+      - host: auth.openai.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+      - host: ab.chatgpt.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+    binaries:
+      - path: /usr/local/bin/codex
+      - path: /usr/local/lib/codex/packages/standalone/releases/*/bin/codex
+
+  antigravity:
+    name: antigravity
+    endpoints:
+      - host: cloudcode-pa.googleapis.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+      - host: daily-cloudcode-pa.googleapis.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+      - host: generativelanguage.googleapis.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+      - host: oauth2.googleapis.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+      - host: accounts.google.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+      - host: antigravity.google
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+    binaries:
+      - path: /usr/local/bin/agy
+
+  github_git:
+    name: github-git-readonly
+    endpoints:
+      - host: github.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        rules:
+          # Git Smart HTTP read-only: clone, fetch, pull.
+          - allow:
+              method: GET
+              path: "/**/info/refs*"
+          - allow:
+              method: POST
+              path: "/**/git-upload-pack"
+    binaries:
+      - path: /usr/bin/git
+      - path: /usr/libexec/git-core/git-remote-http
+
+  github_cli:
+    name: github-cli-readonly
+    endpoints:
+      - host: api.github.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+      - host: objects.githubusercontent.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+      - host: raw.githubusercontent.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+    binaries:
+      - path: /usr/bin/gh
+      - path: /usr/local/bin/gh-actions-lock
+      - path: /usr/local/bin/gh-stack
+      - path: /usr/local/bin/zizmor
+
+  npm_registry:
+    name: npm-registry-readonly
+    endpoints:
+      - host: registry.npmjs.org
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+      - host: registry.frithuz.dev
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+    binaries:
+      - path: /usr/local/bin/pnpm
+      - path: /usr/local/bin/node
+
+  crates_registry:
+    name: crates-registry-readonly
+    endpoints:
+      - host: index.crates.io
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+      - host: static.crates.io
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+      - host: crates.io
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+      - host: registry.frithuz.dev
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+    binaries:
+      - path: /usr/local/bin/rustup
+      - path: /sandbox/.rustup/toolchains/*/bin/cargo
+
+  pypi_registry:
+    name: pypi-registry-readonly
+    endpoints:
+      - host: pypi.org
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+      - host: files.pythonhosted.org
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+    binaries:
+      - path: /usr/local/bin/uv
+      - path: /usr/local/bin/uvx
+      - path: /usr/bin/python3*
+EOF
+
+# Agent CLIs from the agents stage, placed last so updating an agent doesn't
+# invalidate the toolchain layers above. Binaries live read-only under
+# /usr/local (copied by directory so /usr/local/bin/codex stays a symlink);
+# runtime state stays in each user's $HOME.
+COPY --from=agents /usr/local/lib/codex /usr/local/lib/codex
+COPY --from=agents /usr/local/bin/ /usr/local/bin/
+
+ENV IS_SANDBOX=1 \
+    GIT_TERMINAL_PROMPT=0 \
+    CLAUDE_CODE_SHELL=/bin/bash \
+    DISABLE_AUTOUPDATER=1 \
+    AGY_CLI_DISABLE_AUTO_UPDATE=true \
+    PYTHONUNBUFFERED=1 \
+    NODE_USE_SYSTEM_CA=1 \
+    PATH=/sandbox/.local/bin:/sandbox/.cargo/bin:/sandbox/.pnpm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 WORKDIR /sandbox
 CMD ["/bin/bash"]
